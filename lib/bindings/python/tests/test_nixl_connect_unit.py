@@ -132,3 +132,20 @@ async def test_wait_for_completion_raises_on_errored_status(testable_active_op):
 
     with pytest.raises(RuntimeError, match=r"ERRORED|errored|error"):
         await op.wait_for_completion()
+
+
+def test_completed_read_removes_its_notification(nixl_mocks):
+    """NIXL never drops notifications itself, so they would grow with every read."""
+    from dynamo.nixl_connect import OperationKind, OperationStatus, ReadableOperation
+
+    op = ReadableOperation.__new__(ReadableOperation)
+    op._status = OperationStatus.INITIALIZED
+    op._operation_kind = OperationKind.READ
+    op._notification_key = "mine"
+    op._local_desc_list = MagicMock(is_registered=False)
+    op._connection = MagicMock()
+    notifications = {"prefill": [b"other", b"mine"]}
+    op._connection._nixl.update_notifs.return_value = notifications
+
+    assert op.status == OperationStatus.COMPLETE
+    assert notifications == {"prefill": [b"other"]}

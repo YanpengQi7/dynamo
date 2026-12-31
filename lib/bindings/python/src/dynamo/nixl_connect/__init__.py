@@ -1599,6 +1599,9 @@ class PassiveOperation(AbstractOperation):
                     # Once we've found the notification key, we know the operation is complete.
                     if notification_key == self._notification_key:
                         remote_state = OperationStatus.COMPLETE
+                        # NIXL keeps every notification until it is removed, and
+                        # each poll goes through all of them.
+                        values.remove(value)
                         break
 
             if remote_state == OperationStatus.COMPLETE:

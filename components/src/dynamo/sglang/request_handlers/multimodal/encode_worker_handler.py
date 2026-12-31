@@ -48,6 +48,7 @@ from dynamo.common.multimodal.media_source import (
     is_local_media_url,
     read_local_media_bytes,
 )
+from dynamo.common.multimodal.mm_kwargs_transfer import MM_NIXL_CLEANUP_TIMEOUT_S
 from dynamo.common.multimodal.nvdec_decoder import (
     DISABLE_ENV,
     nvdec_available,
@@ -83,8 +84,9 @@ from dynamo.sglang.request_handlers.multimodal.nvdec_video_decoder import (
 
 logger = logging.getLogger(__name__)
 
-# How long to wait for the embedding read once the worker's stream has ended.
-# The read is normally done by then, so this only covers a late notification.
+# How long a request stays open for the embedding read once the worker's stream
+# has ended. The read is normally done by then, so this only covers a late
+# notification.
 UNREAD_EMBEDDINGS_TIMEOUT_S = 5.0
 
 try:
@@ -1036,23 +1038,60 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
 
     @staticmethod
     async def _finish_transfer(
-        transfer_future: Awaitable[None], request_id: Optional[str]
+        transfer: asyncio.Future[None], request_id: Optional[str]
     ) -> None:
-        """Wait briefly for the embedding read, then release the embeddings.
+        """Wait briefly for the embedding read, without cancelling it.
 
         The worker reports a failure as a normal response, so its stream can end
         without a read, and a nixl-read transfer completes only when it is read.
-        Cancelling the wait drops the operation, which deregisters the buffer.
         """
-        try:
-            await asyncio.wait_for(transfer_future, UNREAD_EMBEDDINGS_TIMEOUT_S)
-        except asyncio.TimeoutError:
+        done, _ = await asyncio.wait({transfer}, timeout=UNREAD_EMBEDDINGS_TIMEOUT_S)
+        if done:
+            await transfer  # Raise the transfer's own error, if any.
+            return
+        logger.warning(
+            "Request %s: embeddings were not read within %.1fs after the worker "
+            "finished; keeping them for up to %.1fs more",
+            request_id,
+            UNREAD_EMBEDDINGS_TIMEOUT_S,
+            MM_NIXL_CLEANUP_TIMEOUT_S,
+        )
+
+    @staticmethod
+    def _hold_until_read(
+        transfer_future: Awaitable[None], request_id: Optional[str]
+    ) -> None:
+        """Keep unread embeddings registered after their request has ended.
+
+        A failed request does not prove that prefill stopped reading, and NIXL
+        only reports a finished read. So release them after the read, or after a
+        limit much longer than a read, because an unclaimed buffer looks the same.
+        """
+        transfer = asyncio.ensure_future(transfer_future)
+        if transfer.done():
+            return
+
+        def release() -> None:
             logger.warning(
-                "Request %s: embeddings were not read within %.1fs after the worker "
-                "finished; releasing them",
+                "Request %s: embeddings were still not read after %.1fs; "
+                "releasing them",
                 request_id,
-                UNREAD_EMBEDDINGS_TIMEOUT_S,
+                MM_NIXL_CLEANUP_TIMEOUT_S,
             )
+            # Cancelling drops the operation, which deregisters the buffer.
+            transfer.cancel()
+
+        def finish(transfer: asyncio.Future[None]) -> None:
+            timer.cancel()
+            if not transfer.cancelled() and (error := transfer.exception()):
+                logger.warning(
+                    "Request %s: embedding transfer failed: %r", request_id, error
+                )
+
+        timer = asyncio.get_running_loop().call_later(
+            MM_NIXL_CLEANUP_TIMEOUT_S, release
+        )
+        transfer.add_done_callback(finish)
 
     @_nvtx.range_decorator("mm:enc:generate", color="blue")
     async def generate(
@@ -1127,8 +1166,10 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
             multimodal_inputs=multimodal_groups,
         )
 
+        request_id = context.id() if context else None
         try:
             transfer_future = None
+            response_generator = None
             combined_embeddings_parts: list[torch.Tensor] = []
 
             # Build modality-local metadata in the same order as multimodal_groups.
@@ -1316,10 +1357,15 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 yield data
 
             if transfer_future is not None:
-                await self._finish_transfer(
-                    transfer_future, context.id() if context else None
-                )
+                transfer_future = asyncio.ensure_future(transfer_future)
+                await self._finish_transfer(transfer_future, request_id)
 
         except Exception as e:
             logger.error(f"Error processing request: {e}")
             raise
+        finally:
+            # Also covers a stream that raised or was closed early. A failed
+            # dispatch usually means that no worker got the request, so its
+            # embeddings are not kept.
+            if transfer_future is not None and response_generator is not None:
+                self._hold_until_read(transfer_future, request_id)
